@@ -1,9 +1,11 @@
+import io
 import json
 import os
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from groq import Groq
 from pydantic import BaseModel
 from pypdf import PdfReader
@@ -15,7 +17,20 @@ client = Groq(
 )
 
 model = "openai/gpt-oss-120b"
-app=FastAPI()
+app = FastAPI(title="AI Resume Assistant API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+DEFAULT_RESUME_PATH = Path("resume_ayush.pdf")
+ALLOW_RESUME_UPLOAD = os.getenv("ALLOW_RESUME_UPLOAD", "false").lower() == "true"
+_cached_resume: "Resume | None" = None
+_cached_resume_filename: str = DEFAULT_RESUME_PATH.name
 
 
 
@@ -41,10 +56,15 @@ class Resume(BaseModel):
     certifications: list[str] = []
 resume_schema = Resume.model_json_schema()
 
+class ChatMessage(BaseModel):
+    role: str
+    content: str
+
 class ChatRequest(BaseModel):
     question: str
+    history: list[ChatMessage] = []
 
-def ask_candidate(question: str, resume: Resume):
+def ask_candidate(question: str, resume: Resume, history: list[ChatMessage] | None = None):
 
     system_prompt = f"""
 You are an AI assistant representing a job candidate.
@@ -64,29 +84,23 @@ say
 
 "I don't have enough information to answer that."
 
-4. Be professional.
+4. Be professional and conversational.
 
 5. Answer as if HR is interviewing this candidate.
+
+6. Format responses cleanly for human reading: use short paragraphs, clear headings, and concise bullet points instead of wide Markdown tables unless a comparison table is explicitly requested.
 """
 
+    messages = [{"role": "system", "content": system_prompt}]
+    if history:
+        for msg in history[-10:]:
+            if msg.role in ("user", "assistant"):
+                messages.append({"role": msg.role, "content": msg.content})
+    messages.append({"role": "user", "content": question})
+
     response = client.chat.completions.create(
-
         model=model,
-
-        messages=[
-
-            {
-                "role":"system",
-                "content":system_prompt
-            },
-
-            {
-                "role":"user",
-                "content":question
-            }
-
-        ]
-
+        messages=messages,
     )
 
     return response.choices[0].message.content
@@ -147,33 +161,75 @@ def parse_resume(resume_text):
     return resume
 
 #pdf extraction
-def read_pdf(file_path: Path):
-
-    reader = PdfReader(file_path)
+def read_pdf(file_source: Path | bytes):
+    if isinstance(file_source, bytes):
+        reader = PdfReader(io.BytesIO(file_source))
+    else:
+        reader = PdfReader(file_source)
 
     text = ""
-
     for page in reader.pages:
-
         page_text = page.extract_text()
-
         if page_text:
             text += page_text + "\n"
-
     return text
+
+
+def get_cached_resume() -> Resume:
+    global _cached_resume, _cached_resume_filename
+    if _cached_resume is None:
+        if not DEFAULT_RESUME_PATH.exists():
+            raise HTTPException(status_code=404, detail=f"Resume file {DEFAULT_RESUME_PATH} not found.")
+        resume_text = read_pdf(DEFAULT_RESUME_PATH)
+        _cached_resume = parse_resume(resume_text)
+        _cached_resume_filename = DEFAULT_RESUME_PATH.name
+    return _cached_resume
+
 
 @app.get("/")
 def home():
     return {
-        "message" : "Ye home page hai"
+        "message": "AI Resume Assistant API is running",
+        "resume_file": _cached_resume_filename,
+    }
+
+
+@app.get("/resume")
+def get_resume():
+    resume = get_cached_resume()
+    return {
+        "filename": _cached_resume_filename,
+        "allow_upload": ALLOW_RESUME_UPLOAD,
+        "resume": resume.model_dump(),
+    }
+
+
+@app.post("/upload-resume")
+async def upload_resume(file: UploadFile = File(...)):
+    global _cached_resume, _cached_resume_filename
+    if not ALLOW_RESUME_UPLOAD:
+        raise HTTPException(
+            status_code=403,
+            detail="Resume upload is disabled on this personal assistant.",
+        )
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF files are supported.")
+    content = await file.read()
+    resume_text = read_pdf(content)
+    if not resume_text.strip():
+        raise HTTPException(status_code=400, detail="Could not extract text from the uploaded PDF.")
+    _cached_resume = parse_resume(resume_text)
+    _cached_resume_filename = file.filename
+    return {
+        "filename": _cached_resume_filename,
+        "resume": _cached_resume.model_dump(),
     }
 
 
 @app.post("/chat")
 def chat(request: ChatRequest):
-    resume_text=read_pdf(Path("my_resume.pdf"))
-    resume=parse_resume(resume_text)
-    answer=ask_candidate(request.question, resume)
+    resume = get_cached_resume()
+    answer = ask_candidate(request.question, resume, request.history)
     return {
         "answer": answer
     }
