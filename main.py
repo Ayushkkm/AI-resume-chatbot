@@ -6,6 +6,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from groq import Groq
 from pydantic import BaseModel
 from pypdf import PdfReader
@@ -64,8 +65,7 @@ class ChatRequest(BaseModel):
     question: str
     history: list[ChatMessage] = []
 
-def ask_candidate(question: str, resume: Resume, history: list[ChatMessage] | None = None):
-
+def build_candidate_messages(question: str, resume: Resume, history: list[ChatMessage] | None = None):
     system_prompt = f"""
 You are an AI assistant representing a job candidate.
 
@@ -97,13 +97,30 @@ say
             if msg.role in ("user", "assistant"):
                 messages.append({"role": msg.role, "content": msg.content})
     messages.append({"role": "user", "content": question})
+    return messages
 
+
+def ask_candidate(question: str, resume: Resume, history: list[ChatMessage] | None = None):
+    messages = build_candidate_messages(question, resume, history)
     response = client.chat.completions.create(
         model=model,
         messages=messages,
     )
-
     return response.choices[0].message.content
+
+
+def stream_candidate(question: str, resume: Resume, history: list[ChatMessage] | None = None):
+    messages = build_candidate_messages(question, resume, history)
+    stream = client.chat.completions.create(
+        model=model,
+        messages=messages,
+        stream=True,
+    )
+    for chunk in stream:
+        delta = chunk.choices[0].delta.content if chunk.choices else None
+        if delta:
+            yield f"data: {json.dumps({'token': delta})}\n\n"
+    yield "data: [DONE]\n\n"
 def parse_resume(resume_text):
     system_prompt = f"""
     You are an expert resume parser.
@@ -233,3 +250,16 @@ def chat(request: ChatRequest):
     return {
         "answer": answer
     }
+
+
+@app.post("/chat/stream")
+def chat_stream(request: ChatRequest):
+    resume = get_cached_resume()
+    return StreamingResponse(
+        stream_candidate(request.question, resume, request.history),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )

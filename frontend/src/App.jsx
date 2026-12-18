@@ -175,14 +175,23 @@ export default function App() {
       content: trimmed,
     };
 
-    const nextMessages = [...existingMessages, userMsg];
+    const aiMsgId = `${Date.now()}-a`;
+    const placeholderAiMsg = {
+      id: aiMsgId,
+      role: 'assistant',
+      content: '',
+      promptUsed: trimmed,
+      streaming: true,
+    };
+
+    const nextMessages = [...existingMessages, userMsg, placeholderAiMsg];
     setMessages(nextMessages);
     setInput('');
     setIsSending(true);
     setActiveTab('chat');
 
     try {
-      const res = await fetch(`${apiUrl.replace(/\/$/, '')}/chat`, {
+      const res = await fetch(`${apiUrl.replace(/\/$/, '')}/chat/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -191,28 +200,61 @@ export default function App() {
         }),
       });
 
-      if (!res.ok) {
+      if (!res.ok || !res.body) {
         throw new Error(`Server error (${res.status})`);
       }
 
-      const data = await res.json();
-      const aiMsg = {
-        id: `${Date.now()}-a`,
-        role: 'assistant',
-        content: data.answer || "I don't have enough information to answer that.",
-        promptUsed: trimmed,
-      };
-      const finalMessages = [...nextMessages, aiMsg];
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let fullAnswer = '';
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const line of lines) {
+          const trimmedLine = line.trim();
+          if (!trimmedLine.startsWith('data:')) continue;
+          const payload = trimmedLine.slice(5).trim();
+          if (payload === '[DONE]') continue;
+
+          try {
+            const parsed = JSON.parse(payload);
+            if (parsed.token) {
+              fullAnswer += parsed.token;
+              setMessages((prev) =>
+                prev.map((m) => (m.id === aiMsgId ? { ...m, content: fullAnswer } : m))
+              );
+            }
+          } catch {
+            // Ignore malformed SSE chunks
+          }
+        }
+      }
+
+      const completedContent =
+        fullAnswer || "I don't have enough information to answer that.";
+      const finalMessages = nextMessages.map((m) =>
+        m.id === aiMsgId ? { ...m, content: completedContent, streaming: false } : m
+      );
       setMessages(finalMessages);
       saveSessionMessages(finalMessages);
     } catch (err) {
-      const errMsg = {
-        id: `${Date.now()}-err`,
-        role: 'assistant',
-        content: `Could not reach the AI Resume backend at ${apiUrl}. Make sure FastAPI is running (\`uvicorn main:app --reload\`). Error: ${err.message}`,
-        promptUsed: trimmed,
-      };
-      setMessages([...nextMessages, errMsg]);
+      const errMessages = nextMessages.map((m) =>
+        m.id === aiMsgId
+          ? {
+              ...m,
+              content: `Could not reach the AI Resume backend at ${apiUrl}. Error: ${err.message}`,
+              streaming: false,
+            }
+          : m
+      );
+      setMessages(errMessages);
     } finally {
       setIsSending(false);
     }
@@ -387,89 +429,84 @@ export default function App() {
                         <SparkleIcon size={20} />
                       </div>
                       <div className="ai-card">
-                        <div className="ai-markdown">
-                          <ReactMarkdown
-                            remarkPlugins={[remarkGfm]}
-                            components={MARKDOWN_COMPONENTS}
-                          >
-                            {msg.content}
-                          </ReactMarkdown>
-                        </div>
-                        <div className="ai-actions">
-                          <button
-                            type="button"
-                            className="action-btn"
-                            onClick={() => handleCopy(msg.id, msg.content)}
-                            aria-label="Copy response"
-                          >
-                            {copiedId === msg.id ? (
-                              <Check size={15} color="#22c55e" />
-                            ) : (
-                              <Copy size={15} />
-                            )}
-                            <span className="action-tooltip">
-                              {copiedId === msg.id ? 'Copied!' : 'Copy'}
-                            </span>
-                          </button>
+                        {msg.streaming && !msg.content ? (
+                          <div className="typing-dots">
+                            <span />
+                            <span />
+                            <span />
+                          </div>
+                        ) : (
+                          <div className="ai-markdown">
+                            <ReactMarkdown
+                              remarkPlugins={[remarkGfm]}
+                              components={MARKDOWN_COMPONENTS}
+                            >
+                              {msg.content}
+                            </ReactMarkdown>
+                          </div>
+                        )}
+                        {!msg.streaming && (
+                          <div className="ai-actions">
+                            <button
+                              type="button"
+                              className="action-btn"
+                              onClick={() => handleCopy(msg.id, msg.content)}
+                              aria-label="Copy response"
+                            >
+                              {copiedId === msg.id ? (
+                                <Check size={15} color="#22c55e" />
+                              ) : (
+                                <Copy size={15} />
+                              )}
+                              <span className="action-tooltip">
+                                {copiedId === msg.id ? 'Copied!' : 'Copy'}
+                              </span>
+                            </button>
 
-                          <button
-                            type="button"
-                            className={`action-btn ${feedback[msg.id] === 'up' ? 'active' : ''}`}
-                            onClick={() =>
-                              setFeedback((prev) => ({
-                                ...prev,
-                                [msg.id]: prev[msg.id] === 'up' ? null : 'up',
-                              }))
-                            }
-                            aria-label="Thumbs up"
-                          >
-                            <ThumbsUp size={15} />
-                            <span className="action-tooltip">Helpful</span>
-                          </button>
+                            <button
+                              type="button"
+                              className={`action-btn ${feedback[msg.id] === 'up' ? 'active' : ''}`}
+                              onClick={() =>
+                                setFeedback((prev) => ({
+                                  ...prev,
+                                  [msg.id]: prev[msg.id] === 'up' ? null : 'up',
+                                }))
+                              }
+                              aria-label="Thumbs up"
+                            >
+                              <ThumbsUp size={15} />
+                              <span className="action-tooltip">Helpful</span>
+                            </button>
 
-                          <button
-                            type="button"
-                            className={`action-btn ${feedback[msg.id] === 'down' ? 'active' : ''}`}
-                            onClick={() =>
-                              setFeedback((prev) => ({
-                                ...prev,
-                                [msg.id]: prev[msg.id] === 'down' ? null : 'down',
-                              }))
-                            }
-                            aria-label="Thumbs down"
-                          >
-                            <ThumbsDown size={15} />
-                            <span className="action-tooltip">Not helpful</span>
-                          </button>
+                            <button
+                              type="button"
+                              className={`action-btn ${feedback[msg.id] === 'down' ? 'active' : ''}`}
+                              onClick={() =>
+                                setFeedback((prev) => ({
+                                  ...prev,
+                                  [msg.id]: prev[msg.id] === 'down' ? null : 'down',
+                                }))
+                              }
+                              aria-label="Thumbs down"
+                            >
+                              <ThumbsDown size={15} />
+                              <span className="action-tooltip">Not helpful</span>
+                            </button>
 
-                          <button
-                            type="button"
-                            className="action-btn"
-                            onClick={() => handleRegenerate(idx)}
-                            aria-label="Regenerate response"
-                          >
-                            <RefreshCw size={15} />
-                            <span className="action-tooltip">Regenerate</span>
-                          </button>
-                        </div>
+                            <button
+                              type="button"
+                              className="action-btn"
+                              onClick={() => handleRegenerate(idx)}
+                              aria-label="Regenerate response"
+                            >
+                              <RefreshCw size={15} />
+                              <span className="action-tooltip">Regenerate</span>
+                            </button>
+                          </div>
+                        )}
                       </div>
                     </div>
                   )
-                )}
-
-                {isSending && (
-                  <div className="message-row assistant">
-                    <div className="ai-msg-avatar">
-                      <SparkleIcon size={20} />
-                    </div>
-                    <div className="ai-card" style={{ padding: '12px 18px' }}>
-                      <div className="typing-dots">
-                        <span />
-                        <span />
-                        <span />
-                      </div>
-                    </div>
-                  </div>
                 )}
 
                 <div ref={messagesEndRef} />
