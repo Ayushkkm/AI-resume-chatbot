@@ -17,7 +17,7 @@ client = Groq(
     api_key=os.getenv("GROQ_API_KEY")
 )
 
-model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 app = FastAPI(title="AI Resume Assistant API")
 
 app.add_middleware(
@@ -226,7 +226,12 @@ def health():
 
 @app.get("/resume")
 def get_resume():
-    resume = get_cached_resume()
+    try:
+        resume = get_cached_resume()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to parse resume: {exc}") from exc
     return {
         "filename": _cached_resume_filename,
         "allow_upload": ALLOW_RESUME_UPLOAD,
