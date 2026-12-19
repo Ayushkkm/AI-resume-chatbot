@@ -17,7 +17,7 @@ client = Groq(
     api_key=os.getenv("GROQ_API_KEY")
 )
 
-model = "openai/gpt-oss-120b"
+model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 app = FastAPI(title="AI Resume Assistant API")
 
 app.add_middleware(
@@ -203,12 +203,25 @@ def get_cached_resume() -> Resume:
     return _cached_resume
 
 
+@app.on_event("startup")
+def warm_up_resume():
+    try:
+        get_cached_resume()
+    except Exception:
+        pass
+
+
 @app.get("/")
 def home():
     return {
         "message": "AI Resume Assistant API is running",
         "resume_file": _cached_resume_filename,
     }
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
 
 
 @app.get("/resume")
@@ -221,26 +234,22 @@ def get_resume():
     }
 
 
-@app.post("/upload-resume")
-async def upload_resume(file: UploadFile = File(...)):
-    global _cached_resume, _cached_resume_filename
-    if not ALLOW_RESUME_UPLOAD:
-        raise HTTPException(
-            status_code=403,
-            detail="Resume upload is disabled on this personal assistant.",
-        )
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF files are supported.")
-    content = await file.read()
-    resume_text = read_pdf(content)
-    if not resume_text.strip():
-        raise HTTPException(status_code=400, detail="Could not extract text from the uploaded PDF.")
-    _cached_resume = parse_resume(resume_text)
-    _cached_resume_filename = file.filename
-    return {
-        "filename": _cached_resume_filename,
-        "resume": _cached_resume.model_dump(),
-    }
+if ALLOW_RESUME_UPLOAD:
+    @app.post("/upload-resume")
+    async def upload_resume(file: UploadFile = File(...)):
+        global _cached_resume, _cached_resume_filename
+        content = await file.read()
+        if not file.filename or not file.filename.lower().endswith(".pdf"):
+            raise HTTPException(status_code=400, detail="Only PDF files are supported.")
+        resume_text = read_pdf(content)
+        if not resume_text.strip():
+            raise HTTPException(status_code=400, detail="Could not extract text from the uploaded PDF.")
+        _cached_resume = parse_resume(resume_text)
+        _cached_resume_filename = file.filename
+        return {
+            "filename": _cached_resume_filename,
+            "resume": _cached_resume.model_dump(),
+        }
 
 
 @app.post("/chat")

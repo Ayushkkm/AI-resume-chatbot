@@ -137,6 +137,16 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape' && sidebarOpen) {
+        setSidebarOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [sidebarOpen]);
+
   const saveSessionMessages = (updatedMessages) => {
     if (!updatedMessages.length) return;
     const firstUserMsg = updatedMessages.find((m) => m.role === 'user')?.content || 'Resume Chat';
@@ -321,6 +331,12 @@ export default function App() {
         onChange={handleUploadPdf}
       />
 
+      <div
+        className={`sidebar-backdrop ${sidebarOpen ? 'open' : ''}`}
+        onClick={() => setSidebarOpen(false)}
+        aria-hidden="true"
+      />
+
       <Sidebar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
@@ -357,7 +373,7 @@ export default function App() {
                 }}
               />
               <FileText size={13} />
-              <span>{resumeFilename}</span>
+              <span>{resumeLoading ? 'Waking up AI server...' : resumeFilename}</span>
             </button>
           </div>
 
